@@ -1,3 +1,4 @@
+import asyncio
 import json
 import os
 import re
@@ -6,6 +7,7 @@ import shutil
 import subprocess
 import tempfile
 from typing import Optional
+from urllib.parse import quote
 
 from fastapi import FastAPI, Header, HTTPException, Query
 from fastapi.responses import FileResponse, JSONResponse
@@ -13,43 +15,44 @@ from starlette.background import BackgroundTask
 
 app = FastAPI(title="NABIL YT API")
 
-# API key: environment variable e API_KEY thakle seta, na thakle ei default key
 DEFAULT_API_KEY = "NABILYTAPI777292"
 API_KEY = (os.environ.get("API_KEY") or DEFAULT_API_KEY).strip()
 MIN_KEY_LEN = 16
 
-# Startup validation: API_KEY na thakle (ba khub choto hole) server chalu-i hobe na
 if not API_KEY:
-    raise SystemExit(
-        "\n[STARTUP ERROR] API_KEY environment variable set kora nei.\n"
-        "  Ekta key banan:  python -c \"import secrets; print(secrets.token_urlsafe(32))\"\n"
-        "  Tarpor set korun: export API_KEY=\"apnar_key\"  (ba hosting er Environment settings e)\n"
-    )
+    raise SystemExit("\n[STARTUP ERROR] API_KEY set kora nei.\n")
 if len(API_KEY) < MIN_KEY_LEN:
-    raise SystemExit(
-        f"\n[STARTUP ERROR] API_KEY khub choto ({len(API_KEY)} character). "
-        f"Kompokkhe {MIN_KEY_LEN} character lagbe.\n"
-    )
+    raise SystemExit(f"\n[STARTUP ERROR] API_KEY kompokkhe {MIN_KEY_LEN} character lagbe.\n")
+
 _DEFAULT_COOKIES = os.path.join(os.path.dirname(os.path.abspath(__file__)), "cookies.txt")
 COOKIES_FILE = os.environ.get("YT_COOKIES_FILE", _DEFAULT_COOKIES).strip()
+YT_PROXY = (os.environ.get("YT_PROXY") or "").strip()
+YT_REMOTE_COMPONENTS = (os.environ.get("YT_REMOTE_COMPONENTS") or "").strip()
 YTDLP_TIMEOUT = int(os.environ.get("YTDLP_TIMEOUT", "240"))
+MAX_CONCURRENT = int(os.environ.get("MAX_CONCURRENT_DOWNLOADS", "2"))
 
-# m4a age chai: browser, iPhone, Discord/Telegram bot shob jaygay play hoy
+DOWNLOAD_SEM = asyncio.Semaphore(max(1, MAX_CONCURRENT))
+
 AUDIO_FMT = "bestaudio[ext=m4a]/bestaudio[acodec^=mp4a]/bestaudio/best[height<=480]/best"
 
-# (cookies use korbe kina, extra args)
+# (use_cookies, extractor_args_or_None, format_selector, extract_m4a_with_ffmpeg)
 AUDIO_ATTEMPTS = [
-    (True,  ["-f", AUDIO_FMT]),
-    (True,  ["--extractor-args", "youtube:player_client=tv,web_safari", "-f", AUDIO_FMT]),
-    (True,  ["--extractor-args", "youtube:player_client=mweb,web_embedded", "-f", AUDIO_FMT]),
-    (False, ["--extractor-args", "youtube:player_client=tv,web_safari", "-f", AUDIO_FMT]),
-    (False, ["--extractor-args", "youtube:player_client=android_vr,tv_embedded", "-f", AUDIO_FMT]),
+    (True,  None, AUDIO_FMT, False),
+    (True,  "youtube:player_client=tv_embedded,web_safari", AUDIO_FMT, False),
+    (True,  "youtube:player_client=mweb,web", "bestaudio/best", False),
+    (False, "youtube:player_client=tv_embedded,web_safari", AUDIO_FMT, False),
+    (False, "youtube:player_client=android_vr,mweb", "bestaudio/best", shutil.which("ffmpeg") is not None),
 ]
 
 MIME = {
-    "m4a": "audio/mp4", "mp4": "audio/mp4", "aac": "audio/aac",
-    "webm": "audio/webm", "opus": "audio/ogg", "ogg": "audio/ogg",
-    "mp3": "audio/mpeg", "wav": "audio/wav",
+    "m4a": "audio/mp4",
+    "mp4": "audio/mp4",
+    "aac": "audio/aac",
+    "webm": "audio/webm",
+    "opus": "audio/ogg",
+    "ogg": "audio/ogg",
+    "mp3": "audio/mpeg",
+    "wav": "audio/wav",
 }
 
 ID_RE = re.compile(r"^[A-Za-z0-9_-]{11}$")
@@ -60,22 +63,31 @@ def _check_key(x_key: Optional[str]):
         raise HTTPException(status_code=401, detail="Invalid or missing X-Key")
 
 
-def _js_runtime_args() -> list[str]:
-    # Notun yt-dlp YouTube er jonno ekta JS runtime (deno/node) chay, na thakle
-    # onek format pay na ba "Requested format is not available" dey
+def _detect_js_runtime() -> Optional[str]:
     for rt in ("deno", "node", "bun"):
         if shutil.which(rt):
-            return ["--js-runtimes", rt] if rt != "deno" else []
-    return []
+            return rt
+    return None
 
 
 def _yt_base_args(tmp_dir: Optional[str] = None, use_cookies: bool = True) -> list[str]:
-    args = ["yt-dlp", "--no-playlist", "--no-progress", "--force-ipv4",
-            "--retries", "3", "--extractor-retries", "2"]
-    args += _js_runtime_args()
-    if use_cookies and COOKIES_FILE and os.path.isfile(COOKIES_FILE):
-        # yt-dlp cookies file e abar likhe — ekshathe onek request e file nosto hoy.
-        # Tai protiti request e alada copy use kori.
+    args = [
+        "yt-dlp",
+        "--no-playlist",
+        "--no-progress",
+        "--force-ipv4",
+        "--retries", "3",
+        "--extractor-retries", "3",
+        "--no-check-certificates",
+    ]
+    rt = _detect_js_runtime()
+    if rt:
+        args += ["--js-runtimes", rt]
+    if YT_REMOTE_COMPONENTS:
+        args += ["--remote-components", YT_REMOTE_COMPONENTS]
+    if YT_PROXY:
+        args += ["--proxy", YT_PROXY]
+    if use_cookies and COOKIES_FILE and os.path.isfile(COOKIES_FILE) and os.path.getsize(COOKIES_FILE) > 0:
         cookie_path = COOKIES_FILE
         if tmp_dir:
             cookie_path = os.path.join(tmp_dir, "cookies.txt")
@@ -112,14 +124,18 @@ def _clear_downloads(path: str):
 
 
 def _short_err(stderr: str) -> str:
-    lines = [l for l in (stderr or "").splitlines() if "ERROR" in l]
-    return (lines[-1] if lines else (stderr or "").strip()[-400:])[:400]
+    lines = [l.strip() for l in (stderr or "").splitlines() if "ERROR" in l or "WARNING" in l]
+    if lines:
+        return " | ".join(lines[-2:])[:450]
+    return (stderr or "").strip()[-450:]
 
 
 @app.get("/")
 def health():
     try:
-        ver = subprocess.run(["yt-dlp", "--version"], capture_output=True, text=True, timeout=15).stdout.strip()
+        ver = subprocess.run(
+            ["yt-dlp", "--version"], capture_output=True, text=True, timeout=15
+        ).stdout.strip()
     except Exception as e:
         ver = f"not found: {e}"
     return {
@@ -127,8 +143,9 @@ def health():
         "service": "nabil-yt-api",
         "yt_dlp_version": ver,
         "ffmpeg": bool(shutil.which("ffmpeg")),
-        "js_runtime": next((r for r in ("deno", "node", "bun") if shutil.which(r)), None),
-        "cookies_loaded": bool(COOKIES_FILE and os.path.isfile(COOKIES_FILE)),
+        "js_runtime": _detect_js_runtime(),
+        "proxy_set": bool(YT_PROXY),
+        "cookies_loaded": bool(COOKIES_FILE and os.path.isfile(COOKIES_FILE) and os.path.getsize(COOKIES_FILE) > 0),
         "api_key_set": bool(API_KEY),
     }
 
@@ -174,67 +191,88 @@ def search(q: str = Query(..., min_length=1), x_key: Optional[str] = Header(defa
     return {"results": results}
 
 
+def _run_audio_attempts(url: str, tmp_dir: str):
+    out_tmpl = os.path.join(tmp_dir, "audio.%(ext)s")
+    errors: list[str] = []
+
+    for use_cookies, extractor_args, fmt, extract_m4a in AUDIO_ATTEMPTS:
+        _clear_downloads(tmp_dir)
+        cmd = _yt_base_args(tmp_dir, use_cookies=use_cookies)
+        if extractor_args:
+            cmd += ["--extractor-args", extractor_args]
+        cmd += ["-f", fmt, "-o", out_tmpl]
+        if extract_m4a:
+            cmd += ["-x", "--audio-format", "m4a"]
+        cmd.append(url)
+
+        try:
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=YTDLP_TIMEOUT)
+        except subprocess.TimeoutExpired:
+            errors.append(f"cookies={use_cookies}: timeout")
+            continue
+        except Exception as e:
+            errors.append(f"cookies={use_cookies}: {e}")
+            continue
+
+        files = [
+            os.path.join(tmp_dir, f)
+            for f in os.listdir(tmp_dir)
+            if f.startswith("audio.")
+            and not f.endswith((".part", ".ytdl", ".temp"))
+            and os.path.getsize(os.path.join(tmp_dir, f)) > 0
+        ]
+        if proc.returncode == 0 and files:
+            return files, errors
+
+        err = _short_err(proc.stderr) or f"exit={proc.returncode}"
+        errors.append(f"cookies={use_cookies}: {err}")
+        print(f"[AUDIO RETRY FAIL] cookies={use_cookies} client={extractor_args} err={err}")
+        if re.search(r"Private video|Video unavailable|removed|copyright", err, re.I):
+            break
+
+    return [], errors
+
+
 @app.get("/audio")
-def audio(
+async def audio(
     url: str = Query(..., min_length=1),
     title: str = Query(default="track"),
-    download: bool = Query(default=False, description="true dile download hobe, na dile browser/player e play hobe"),
+    download: bool = Query(default=False),
     x_key: Optional[str] = Header(default=None),
-    key: Optional[str] = Query(default=None, description="<audio src> e header deya jay na, tai ?key= o chole"),
+    key: Optional[str] = Query(default=None),
 ):
     _check_key(x_key or key)
     url = _normalize_url(url)
     tmp_dir = tempfile.mkdtemp(prefix="ytapi_")
-    out_tmpl = os.path.join(tmp_dir, "audio.%(ext)s")
 
-    files: list[str] = []
-    errors: list[str] = []
-
-    for use_cookies, extra in AUDIO_ATTEMPTS:
-        _clear_downloads(tmp_dir)
-        cmd = (_yt_base_args(tmp_dir, use_cookies=use_cookies) + extra
-               + ["--match-filter", "!is_live", "-o", out_tmpl, url])
-        try:
-            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=YTDLP_TIMEOUT)
-        except subprocess.TimeoutExpired:
-            errors.append("timeout")
-            continue
-        except Exception as e:
-            errors.append(str(e))
-            continue
-
-        files = [
-            os.path.join(tmp_dir, f) for f in os.listdir(tmp_dir)
-            if f.startswith("audio.") and not f.endswith((".part", ".ytdl", ".temp"))
-            and os.path.getsize(os.path.join(tmp_dir, f)) > 0
-        ]
-        if proc.returncode == 0 and files:
-            break
-        files = []
-        err = _short_err(proc.stderr)
-        errors.append(err)
-        print(f"[AUDIO RETRY FAIL] cookies={use_cookies} extra={extra} err={err}")
-        # Video private/removed hole baki try kore labh nai
-        if re.search(r"Private video|Video unavailable|removed|copyright", err, re.I):
-            break
+    async with DOWNLOAD_SEM:
+        files, errors = await asyncio.to_thread(_run_audio_attempts, url, tmp_dir)
 
     if not files:
         _cleanup_dir(tmp_dir)
-        last = errors[-1] if errors else "unknown error"
+        joined = " || ".join(errors) if errors else "unknown error"
         hint = ""
-        if re.search(r"Sign in to confirm|not a bot", " ".join(errors), re.I):
-            hint = " | Hint: server IP block kora. Notun cookies.txt dao ba proxy use koro."
-        raise HTTPException(status_code=502, detail=f"yt-dlp failed: {last}{hint}")
+        if re.search(r"Sign in to confirm|not a bot|cookies", joined, re.I):
+            hint = " | Server IP/cookies block: fresh Netscape cookies.txt ba residential YT_PROXY din."
+        elif re.search(r"Requested format is not available|nsig|signature", joined, re.I):
+            hint = " | yt-dlp update korun (pip install -U yt-dlp) ar deno/node install korun."
+        raise HTTPException(status_code=502, detail=f"yt-dlp failed: {joined}{hint}")
 
     file_path = max(files, key=os.path.getsize)
     ext = os.path.splitext(file_path)[1].lstrip(".").lower() or "m4a"
     safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", title)[:40].strip("_") or "track"
+    encoded_name = quote(f"{safe_name}.{ext}")
 
+    disposition = "attachment" if download else "inline"
     return FileResponse(
         path=file_path,
         media_type=MIME.get(ext, "application/octet-stream"),
         filename=f"{safe_name}.{ext}",
-        content_disposition_type="attachment" if download else "inline",
-        headers={"X-Ext": ext, "Accept-Ranges": "bytes", "Cache-Control": "no-store"},
+        headers={
+            "Content-Disposition": f'{disposition}; filename="{safe_name}.{ext}"; filename*=UTF-8\'\'{encoded_name}',
+            "X-Ext": ext,
+            "Accept-Ranges": "bytes",
+            "Cache-Control": "no-store",
+        },
         background=BackgroundTask(_cleanup_dir, tmp_dir),
     )
